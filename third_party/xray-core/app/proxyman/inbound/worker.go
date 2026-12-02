@@ -35,26 +35,31 @@ type worker interface {
 	Proxy() proxy.Inbound
 }
 
+type trackedConnection struct {
+	conn   stat.Connection
+	cancel context.CancelFunc
+}
+
 type connectionTracker struct {
 	access  sync.Mutex
 	closing bool
 	nextID  uint64
-	active  map[uint64]stat.Connection
+	active  map[uint64]trackedConnection
 	wait    sync.WaitGroup
 }
 
-func (t *connectionTracker) add(conn stat.Connection) (uint64, bool) {
+func (t *connectionTracker) add(conn stat.Connection, cancel context.CancelFunc) (uint64, bool) {
 	t.access.Lock()
 	defer t.access.Unlock()
 	if t.closing {
 		return 0, false
 	}
 	if t.active == nil {
-		t.active = make(map[uint64]stat.Connection)
+		t.active = make(map[uint64]trackedConnection)
 	}
 	t.nextID++
 	id := t.nextID
-	t.active[id] = conn
+	t.active[id] = trackedConnection{conn: conn, cancel: cancel}
 	t.wait.Add(1)
 	return id, true
 }
@@ -76,14 +81,17 @@ func (t *connectionTracker) stopAccepting() {
 
 func (t *connectionTracker) closeAll() {
 	t.access.Lock()
-	connections := make([]stat.Connection, 0, len(t.active))
-	for _, conn := range t.active {
-		connections = append(connections, conn)
+	entries := make([]trackedConnection, 0, len(t.active))
+	for _, entry := range t.active {
+		entries = append(entries, entry)
 	}
 	t.access.Unlock()
 
-	for _, conn := range connections {
-		common.Close(conn)
+	for _, entry := range entries {
+		if entry.cancel != nil {
+			entry.cancel()
+		}
+		common.Close(entry.conn)
 	}
 	t.wait.Wait()
 }
@@ -114,15 +122,15 @@ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyM
 }
 
 func (w *tcpWorker) callback(conn stat.Connection) {
-	connectionID, accepted := w.connections.add(conn)
+	ctx, cancel := context.WithCancel(w.ctx)
+	connectionID, accepted := w.connections.add(conn, cancel)
 	if !accepted {
+		cancel()
 		common.Close(conn)
 		return
 	}
 	defer w.connections.remove(connectionID)
 	defer common.Close(conn)
-
-	ctx, cancel := context.WithCancel(w.ctx)
 	defer cancel()
 	sid := session.NewID()
 	ctx = c.ContextWithID(ctx, sid)
@@ -579,15 +587,15 @@ type dsWorker struct {
 }
 
 func (w *dsWorker) callback(conn stat.Connection) {
-	connectionID, accepted := w.connections.add(conn)
+	ctx, cancel := context.WithCancel(w.ctx)
+	connectionID, accepted := w.connections.add(conn, cancel)
 	if !accepted {
+		cancel()
 		common.Close(conn)
 		return
 	}
 	defer w.connections.remove(connectionID)
 	defer common.Close(conn)
-
-	ctx, cancel := context.WithCancel(w.ctx)
 	defer cancel()
 	sid := session.NewID()
 	ctx = c.ContextWithID(ctx, sid)

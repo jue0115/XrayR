@@ -245,12 +245,24 @@ func (p *Panel) Start() (err error) {
 func (p *Panel) Close() error {
 	p.access.Lock()
 	defer p.access.Unlock()
-	var closeErrs []error
+	var (
+		closeErrs []error
+		errMu     sync.Mutex
+		wg        sync.WaitGroup
+	)
 	for i := len(p.Service) - 1; i >= 0; i-- {
-		if err := p.Service[i].Close(); err != nil {
-			closeErrs = append(closeErrs, err)
-		}
+		s := p.Service[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Close(); err != nil {
+				errMu.Lock()
+				closeErrs = append(closeErrs, err)
+				errMu.Unlock()
+			}
+		}()
 	}
+	wg.Wait()
 	p.Service = nil
 	if p.Server != nil {
 		if err := p.Server.Close(); err != nil {

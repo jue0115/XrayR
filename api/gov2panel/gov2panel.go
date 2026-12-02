@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/XrayR-project/XrayR/api"
@@ -20,7 +21,10 @@ import (
 
 // APIClient API config
 type APIClient struct {
+	mu           sync.Mutex
 	ctx          context.Context
+	cancel       context.CancelFunc
+	shuttingDown bool
 	APIHost      string
 	NodeID       int
 	Key          string
@@ -39,9 +43,11 @@ type APIClient struct {
 func New(apiConfig *api.Config) *APIClient {
 
 	//https://goframe.org/pages/viewpage.action?pageId=1114381
+	ctx, cancel := context.WithCancel(context.Background())
 
 	apiClient := &APIClient{
-		ctx:          context.Background(),
+		ctx:          ctx,
+		cancel:       cancel,
 		APIHost:      apiConfig.APIHost,
 		NodeID:       apiConfig.NodeID,
 		Key:          apiConfig.Key,
@@ -282,9 +288,50 @@ func (c *APIClient) Debug() {
 
 }
 
+func (c *APIClient) CancelRequests() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	cancel := c.cancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *APIClient) PrepareShutdown(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	oldCancel := c.cancel
+	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.shuttingDown = true
+	c.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+}
+
+func (c *APIClient) Close() error {
+	c.CancelRequests()
+	return nil
+}
+
+func (c *APIClient) requestContext() (context.Context, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx == nil {
+		return context.Background(), c.shuttingDown
+	}
+	return c.ctx, c.shuttingDown
+}
+
 // request 统一请求接口
 func (c *APIClient) sendRequest(headerM map[string]string, method string, url string, data g.Map) (reslutJson *gjson.Json, err error) {
 	url = c.APIHost + url
+	reqCtx, shuttingDown := c.requestContext()
 
 	client := gclient.New()
 
@@ -295,7 +342,9 @@ func (c *APIClient) sendRequest(headerM map[string]string, method string, url st
 	} else {
 		client.SetTimeout(5 * time.Second)
 	}
-	client.Retry(3, 10*time.Second) //方法用于设置请求失败时重连次数和重连间隔。
+	if !shuttingDown {
+		client.Retry(3, 10*time.Second) //方法用于设置请求失败时重连次数和重连间隔。
+	}
 
 	client.SetHeaderMap(headerM)
 	client.SetHeader("Content-Type", "application/json")
@@ -305,9 +354,9 @@ func (c *APIClient) sendRequest(headerM map[string]string, method string, url st
 
 	switch method {
 	case "GET":
-		gResponse, err = client.Get(c.ctx, url, data)
+		gResponse, err = client.Get(reqCtx, url, data)
 	case "POST":
-		gResponse, err = client.Post(c.ctx, url, data)
+		gResponse, err = client.Post(reqCtx, url, data)
 	default:
 		err = fmt.Errorf("unsupported method: %s", method)
 		return

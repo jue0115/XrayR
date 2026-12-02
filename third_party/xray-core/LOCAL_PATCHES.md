@@ -1,11 +1,11 @@
 # 本地 Xray-core 补丁
 
-基线：上游 [v26.10.31](https://github.com/XTLS/Xray-core/releases/tag/v26.10.31)，
-提交 `a4a3dff5b20c2faae567b742c172c7b95e75c083`。
-XrayR 的 `go.mod` 使用本地版本标识 `v1.261031.0`，并继续通过 `replace`
+基线：上游 [v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)，
+提交 `676eaf66f8f05d4d558ee7a74b4736623d3feeb9`。
+XrayR 的 `go.mod` 使用本地版本标识 `v1.261109.0`，并继续通过 `replace`
 引用本目录；源码固定来自上述官方标签，不使用 main 分支或未合入的 PR。
-项目最低 Go 版本、GitHub Actions 均固定为 `1.27.3`，
-Docker 构建镜像使用 `golang:1.27.3-alpine`；本机验证也使用 Go 1.27.3。
+项目最低 Go 版本固定为 `1.27.4`，GitHub Actions 使用 `stable`（最新稳定版 Go），
+Docker 构建镜像使用 `golang:1.27.4-alpine`；本机验证也使用 Go 1.27.4。
 
 ## 使用上游实现
 
@@ -29,8 +29,10 @@ Docker 构建镜像使用 `golang:1.27.3-alpine`；本机验证也使用 Go 1.27
   XrayR 自动生成的出站及自定义出站配置均无需迁移。保留新版拨号实现、
   新格式支持及其他配置校验/警告，不回退整个出站模块。
 - `common/net/destination.go`：`RawNetAddr` 对空地址返回 nil，避免 UDP 空指针崩溃。
-- `app/proxyman`、`core/xray.go`：关闭入站活动连接、UDP 清理任务和出站池；
-  动态处理器添加失败时回滚，关闭/移除处理器时释放其资源。
+- `app/proxyman`、`core/xray.go`：关闭入站活动连接并取消其连接上下文（`worker.go`），
+  关闭 UDP 清理任务和出站池；动态处理器添加失败时回滚（同步上游 `inbound.go` 警告日志），
+  关闭/移除处理器时释放其资源；`outbound/handler.go` 同步上游 Mux 默认并发配置。
+- `proxy/freedom/freedom.go`：`blackhole` 等待期间监听 `ctx.Done()`，内核关闭时立即中断退出。
 - `app/dns`：关闭缓存、DNS 客户端、周期清理任务及 DoH/DoQ 连接。
   新版 DNS Lua 状态池关闭与这些清理合并执行，不覆盖为上游仅关闭脚本的实现。
 - `common/buf`、`common/mux`、`common/signal/pubsub`：复用挂起的超时读取，
@@ -173,3 +175,18 @@ Windows 上游 Unix socket 测试失败，公网 DNS 测试未作为离线验收
 - 升级前源码备份在 `.tmp-xray/local-before-v26.10.31`，临时文件仍仅位于
   XrayR 目录；验证完成后提交并推送 XrayR `v1.0.7` tag，未修改 SSPanel
   面板、未部署或重启生产服务，不移动或覆盖旧 tag。
+
+## v26.11.9 同步验证
+
+- 通过 `v26.10.31` 官方基线、本地源码和 `v26.11.9` 标签三方同步全部上游变更文件；
+  保留资源清理、日志、流量/限速、XMUX 指针参数及旧 freedom 配置兼容补丁，
+  纳入上游 `utls`（Chrome 155+ 默认指纹）、`reality`、`mux.cool` `MutexWriter`/并发上限、
+  入站启动失败清理、Freedom `finalRules` 及 XDRIVE 传输优化。
+- 保留 `v26.10.21` 引入的 `x509roots/fallback` 根证书依赖及 Go `1.27.4`。
+- 同步新增：`worker.go` 在关闭活动入站连接时同时取消连接上下文，
+  `freedom.go` `blackhole` 响应 `ctx.Done()` 立即中断，避免停机等待。
+- 同步恢复 XrayR 默认 `ConnectionConfig.ConnIdle` 为 `300` 秒（`panel/defaultConfig.go`
+  及 `release/config/config.yml.example`），并实现停机立即取消挂起面板请求、
+  单次有限超时补报流量与快速退出。
+- 升级前源码备份在 `.tmp-xray/local-before-v26.11.9`；合并 Dependabot PR #37–#41
+  后发布 XrayR `v1.0.8` tag。

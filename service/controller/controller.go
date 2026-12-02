@@ -30,31 +30,35 @@ type LimitInfo struct {
 	originSpeedLimit  uint64
 }
 
+const defaultShutdownTimeout = 3 * time.Second
+
 type Controller struct {
-	server          *core.Instance
-	config          *Config
-	clientInfo      api.ClientInfo
-	apiClient       api.API
-	nodeInfo        *api.NodeInfo
-	Tag             string
-	userList        *[]api.UserInfo
-	pendingNodeInfo *api.NodeInfo
-	pendingUserList *[]api.UserInfo // Only the latest desired snapshot, never a retry queue.
-	tasks           []periodicTask
-	limitedUsers    map[api.UserInfo]LimitInfo
-	warnedUsers     map[api.UserInfo]int
-	panelType       string
-	ibm             inbound.Manager
-	obm             outbound.Manager
-	stm             stats.Manager
-	dispatcher      *mydispatcher.DefaultDispatcher
-	startAt         time.Time
-	lastOnlineLog   time.Time // throttle: last time the online-user count was logged
-	logger          *log.Entry
-	monitorAccess   sync.Mutex
-	taskState       sync.Mutex
-	taskWG          sync.WaitGroup
-	closing         atomic.Bool
+	server           *core.Instance
+	config           *Config
+	clientInfo       api.ClientInfo
+	apiClient        api.API
+	nodeInfo         *api.NodeInfo
+	Tag              string
+	userList         *[]api.UserInfo
+	pendingNodeInfo  *api.NodeInfo
+	pendingUserList  *[]api.UserInfo // Only the latest desired snapshot, never a retry queue.
+	tasks            []periodicTask
+	limitedUsers     map[api.UserInfo]LimitInfo
+	warnedUsers      map[api.UserInfo]int
+	panelType        string
+	ibm              inbound.Manager
+	obm              outbound.Manager
+	stm              stats.Manager
+	dispatcher       *mydispatcher.DefaultDispatcher
+	startAt          time.Time
+	lastOnlineLog    time.Time // throttle: last time the online-user count was logged
+	logger           *log.Entry
+	monitorAccess    sync.Mutex
+	taskState        sync.Mutex
+	taskWG           sync.WaitGroup
+	closing          atomic.Bool
+	reportingTraffic atomic.Bool
+	shutdownTimeout  time.Duration
 }
 
 type periodicTask struct {
@@ -201,6 +205,12 @@ func (c *Controller) Start() error {
 
 // Close implement the Close() function of the service interface
 func (c *Controller) Close() error {
+	timeout := c.shutdownTimeout
+	if timeout <= 0 {
+		timeout = defaultShutdownTimeout
+	}
+	deadline := time.Now().Add(timeout)
+
 	c.taskState.Lock()
 	c.closing.Store(true)
 	c.taskState.Unlock()
@@ -214,8 +224,37 @@ func (c *Controller) Close() error {
 			}
 		}
 	}
-	c.taskWG.Wait()
-	c.tasks = nil
+
+	taskDone := make(chan struct{})
+	go func() {
+		c.taskWG.Wait()
+		close(taskDone)
+	}()
+
+	canceller, hasCancel := c.apiClient.(interface{ CancelRequests() })
+	if hasCancel && !c.reportingTraffic.Load() {
+		canceller.CancelRequests()
+	}
+
+	tasksStopped := false
+	timer := time.NewTimer(time.Until(deadline))
+	select {
+	case <-taskDone:
+		tasksStopped = true
+	case <-timer.C:
+		if hasCancel {
+			canceller.CancelRequests()
+		}
+	}
+	timer.Stop()
+
+	if tasksStopped {
+		c.tasks = nil
+		c.flushShutdownTraffic(deadline)
+	} else {
+		c.logger.Warn("Periodic tasks did not stop before shutdown deadline; skipping final traffic flush")
+	}
+
 	if closer, ok := c.apiClient.(interface{ Close() error }); ok {
 		if err := closer.Close(); err != nil {
 			c.logger.Warnf("Close panel API client failed: %s", err)
@@ -223,6 +262,36 @@ func (c *Controller) Close() error {
 		}
 	}
 	return errors.Join(closeErrs...)
+}
+
+func (c *Controller) flushShutdownTraffic(deadline time.Time) {
+	if c.userList == nil || c.stm == nil || c.config == nil || c.config.DisableUploadTraffic {
+		return
+	}
+	var snapshots []*trafficSnapshot
+	for _, user := range *c.userList {
+		if snapshot := c.snapshotTraffic(user); snapshot != nil {
+			snapshots = append(snapshots, snapshot)
+		}
+	}
+	if len(snapshots) == 0 {
+		return
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		c.logger.Warnf("Shutdown deadline reached before flushing traffic users=%d", len(snapshots))
+		return
+	}
+	flushCtx, cancel := context.WithTimeout(context.Background(), remaining)
+	defer cancel()
+	if preparer, ok := c.apiClient.(interface{ PrepareShutdown(context.Context) }); ok {
+		preparer.PrepareShutdown(flushCtx)
+	}
+	if err := c.reportTraffic(snapshots); err != nil {
+		c.logger.Warnf("Report shutdown traffic failed users=%d: %s", len(snapshots), err)
+	} else {
+		c.logger.Infof("Reported shutdown traffic for %d users", len(snapshots))
+	}
 }
 
 func (c *Controller) runPeriodic(execute func() error) error {
@@ -265,9 +334,14 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 				newNodeInfo = c.nodeInfo
 			}
 		} else {
-			c.logger.Warnf("Fetch node info failed; keeping current state: %s", err)
+			if !c.closing.Load() {
+				c.logger.Warnf("Fetch node info failed; keeping current state: %s", err)
+			}
 			return nil
 		}
+	}
+	if c.closing.Load() {
+		return nil
 	}
 	if newNodeInfo == nil || newNodeInfo.Port == 0 {
 		c.logger.Warn("Invalid node info; keeping current state: server port must > 0")
@@ -288,9 +362,14 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 				newUserInfo = c.userList
 			}
 		} else {
-			c.logger.Warnf("Fetch user list failed; keeping current users: %s", err)
+			if !c.closing.Load() {
+				c.logger.Warnf("Fetch user list failed; keeping current users: %s", err)
+			}
 			return nil
 		}
+	}
+	if c.closing.Load() {
+		return nil
 	}
 	if newUserInfo == nil {
 		c.logger.Warn("Fetch user list failed; panel returned a nil list")
@@ -372,9 +451,9 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 
 	// Fetch rules only after a node replacement has committed, so rollback
 	// never leaves the restored tag with rules from the failed configuration.
-	if !c.config.DisableGetRule {
+	if !c.config.DisableGetRule && !c.closing.Load() {
 		if ruleList, err := c.apiClient.GetNodeRule(); err != nil {
-			if err.Error() != api.RuleNotModified {
+			if err.Error() != api.RuleNotModified && !c.closing.Load() {
 				c.logger.Warnf("Fetch rule list failed; keeping current rules: %s", err)
 			}
 		} else if ruleList == nil {
@@ -809,8 +888,11 @@ func (c *Controller) userInfoMonitor() (err error) {
 			Disk:   Disk,
 			Uptime: Uptime,
 		})
-	if err != nil {
+	if err != nil && !c.closing.Load() {
 		c.logger.Warnf("Report node status failed: %s", err)
+	}
+	if c.closing.Load() {
+		return nil
 	}
 	// Unlock users
 	activeUsers := c.userList
@@ -896,10 +978,16 @@ func (c *Controller) userInfoMonitor() (err error) {
 			}
 		}
 	}
-	if len(userTraffic) > 0 {
-		if err := c.reportTraffic(userTraffic); err != nil {
+	if len(userTraffic) > 0 && !c.closing.Load() {
+		c.reportingTraffic.Store(true)
+		err := c.reportTraffic(userTraffic)
+		c.reportingTraffic.Store(false)
+		if err != nil && !c.closing.Load() {
 			c.logger.Warnf("Report user traffic failed users=%d; counters retained for next cycle: %s", len(userTraffic), err)
 		}
+	}
+	if c.closing.Load() {
+		return nil
 	}
 
 	// Report Online info
@@ -907,7 +995,9 @@ func (c *Controller) userInfoMonitor() (err error) {
 		c.logger.Warnf("Read online devices failed: %s", err)
 	} else if len(*onlineDevice) > 0 {
 		if err = c.apiClient.ReportNodeOnlineUsers(onlineDevice); err != nil {
-			c.logger.Warnf("Report online users failed records=%d: %s", len(*onlineDevice), err)
+			if !c.closing.Load() {
+				c.logger.Warnf("Report online users failed records=%d: %s", len(*onlineDevice), err)
+			}
 		} else {
 			if time.Since(c.lastOnlineLog) >= time.Hour {
 				c.lastOnlineLog = time.Now()
@@ -915,13 +1005,18 @@ func (c *Controller) userInfoMonitor() (err error) {
 			}
 		}
 	}
+	if c.closing.Load() {
+		return nil
+	}
 
 	// Report Illegal user
 	if detectResult, err := c.GetDetectResult(c.Tag); err != nil {
 		c.logger.Warnf("Read audit results failed: %s", err)
 	} else if len(*detectResult) > 0 {
 		if err = c.apiClient.ReportIllegal(detectResult); err != nil {
-			c.logger.Warnf("Report illegal behaviors failed records=%d; drained results discarded: %s", len(*detectResult), err)
+			if !c.closing.Load() {
+				c.logger.Warnf("Report illegal behaviors failed records=%d; drained results discarded: %s", len(*detectResult), err)
+			}
 		} else {
 			c.logger.Printf("Report %d illegal behaviors", len(*detectResult))
 		}

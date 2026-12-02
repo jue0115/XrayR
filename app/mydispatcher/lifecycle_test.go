@@ -46,7 +46,7 @@ func TestLifecycleDirectBlackholeAndCancellation(t *testing.T) {
 			defer peer.Close()
 			h := &freedom.Handler{}
 			if err := h.Init(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{
-				Action: freedom.RuleAction_Block, BlockDelay: &freedom.Range{Min: 1, Max: 1},
+				Action: freedom.RuleAction_Block, Delay: &freedom.Range{Min: 1, Max: 1},
 			}}}, nil); err != nil {
 				t.Fatal(err)
 			}

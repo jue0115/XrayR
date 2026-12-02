@@ -24,6 +24,7 @@ import (
 
 // APIClient create an api client to the panel.
 type APIClient struct {
+	api.RequestLifecycle
 	client        *resty.Client
 	APIHost       string
 	NodeID        int
@@ -40,7 +41,11 @@ type APIClient struct {
 }
 
 func (c *APIClient) Close() error {
-	if c != nil && c.client != nil {
+	if c == nil {
+		return nil
+	}
+	c.CancelRequests()
+	if c.client != nil {
 		c.client.GetClient().CloseIdleConnections()
 	}
 	return nil
@@ -86,6 +91,7 @@ func New(apiConfig *api.Config) *APIClient {
 		LocalRuleList: localRuleList,
 		eTags:         make(map[string]string),
 	}
+	apiClient.Attach(client)
 	return apiClient
 }
 

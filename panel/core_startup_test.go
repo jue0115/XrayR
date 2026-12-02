@@ -61,3 +61,13 @@ func TestCoreStartsRoutingBeforeInbounds(t *testing.T) {
 		t.Fatal("inbound startup check did not run")
 	}
 }
+
+func TestDefaultConnectionConfigConnIdle(t *testing.T) {
+	if got := getDefaultConnectionConfig().ConnIdle; got != 300 {
+		t.Fatalf("getDefaultConnectionConfig().ConnIdle = %d, want 300", got)
+	}
+	policy := parseConnectionConfig(nil)
+	if policy.ConnectionIdle == nil || *policy.ConnectionIdle != 300 {
+		t.Fatalf("parseConnectionConfig(nil).ConnectionIdle = %v, want 300", policy.ConnectionIdle)
+	}
+}

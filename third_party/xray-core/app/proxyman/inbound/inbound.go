@@ -57,7 +57,9 @@ func (m *Manager) AddHandler(ctx context.Context, handler inbound.Handler) error
 			} else {
 				m.untaggedHandlers = m.untaggedHandlers[:len(m.untaggedHandlers)-1]
 			}
-			_ = handler.Close()
+			if err := handler.Close(); err != nil {
+				errors.LogWarningInner(ctx, err, "failed to close handler ", tag)
+			}
 			return err
 		}
 	}
